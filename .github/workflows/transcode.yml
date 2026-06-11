@@ -1,0 +1,96 @@
+name: Transcode
+
+# Free transcode worker for HLS-only videos (e.g. Vimeo) that the transcriber can't ingest
+# directly. This repo is PUBLIC so Actions minutes are free — therefore the dispatch carries
+# ONLY an opaque job id. The worker fetches the actual video URL + storage path from the
+# orchestrator at runtime (bearer-authed) and masks both, so nothing sensitive appears in
+# the publicly visible run logs.
+#
+# Required repo secrets:
+#   SUPABASE_URL                - https://<project>.supabase.co
+#   SUPABASE_SERVICE_ROLE_KEY   - service role key (Storage write)
+#   TRANSCODE_CALLBACK_SECRET   - bearer for the job-detail fetch + result callback
+#   ONBRIO_URL                  - optional; defaults to https://onbriohq.com
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: transcode_jobs row id (opaque UUID; details are fetched at runtime)
+        required: true
+
+# One run per job id — a replayed dispatch queues behind (and no-ops via the 409 below).
+concurrency:
+  group: transcode-${{ inputs.job_id }}
+
+jobs:
+  transcode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ONBRIO_URL: ${{ secrets.ONBRIO_URL || 'https://onbriohq.com' }}
+      JOB_ID: ${{ inputs.job_id }}
+    steps:
+      - name: Fetch job details (masked)
+        id: job
+        run: |
+          set -euo pipefail
+          resp=$(curl -sSf "$ONBRIO_URL/api/transcription/transcode-job?job_id=$JOB_ID" \
+            -H "Authorization: Bearer ${{ secrets.TRANSCODE_CALLBACK_SECRET }}")
+          video_url=$(jq -er .video_url <<<"$resp")
+          storage_path=$(jq -er .storage_path <<<"$resp")
+          # Mask BEFORE writing to outputs so neither value can ever print in public logs.
+          echo "::add-mask::$video_url"
+          echo "::add-mask::$storage_path"
+          echo "video_url=$video_url" >> "$GITHUB_OUTPUT"
+          echo "storage_path=$storage_path" >> "$GITHUB_OUTPUT"
+
+      - name: Install yt-dlp + ffmpeg
+        run: |
+          sudo curl -sSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
+          sudo chmod a+rx /usr/local/bin/yt-dlp
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          yt-dlp --version
+          ffmpeg -version | head -1
+
+      - name: Download audio + extract mono MP3
+        env:
+          VIDEO_URL: ${{ steps.job.outputs.video_url }}
+        run: |
+          set -euo pipefail
+          # --quiet: yt-dlp would otherwise echo URLs/titles into the public log.
+          yt-dlp --quiet --no-warnings --no-progress --referer "https://vimeo.com/" \
+            -f "ba" -x --audio-format mp3 --audio-quality 5 \
+            --postprocessor-args "-ac 1" \
+            -o "audio.%(ext)s" "$VIDEO_URL"
+          ls -lh audio.mp3
+
+      - name: Upload audio to Supabase Storage
+        env:
+          STORAGE_PATH: ${{ steps.job.outputs.storage_path }}
+        run: |
+          set -euo pipefail
+          curl -sSf -o /dev/null -X POST \
+            "${{ secrets.SUPABASE_URL }}/storage/v1/object/client-assets/$STORAGE_PATH" \
+            -H "Authorization: Bearer ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}" \
+            -H "apikey: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}" \
+            -H "Content-Type: audio/mpeg" \
+            -H "x-upsert: true" \
+            --data-binary @audio.mp3
+
+      - name: Callback — success
+        if: success()
+        run: |
+          curl -sSf -o /dev/null -X POST "$ONBRIO_URL/api/transcription/transcode-callback" \
+            -H "Authorization: Bearer ${{ secrets.TRANSCODE_CALLBACK_SECRET }}" \
+            -H "content-type: application/json" \
+            --data "{\"job_id\":\"$JOB_ID\",\"ok\":true,\"github_run_id\":\"${{ github.run_id }}\"}"
+
+      - name: Callback — failure
+        if: failure()
+        run: |
+          curl -sS -o /dev/null -X POST "$ONBRIO_URL/api/transcription/transcode-callback" \
+            -H "Authorization: Bearer ${{ secrets.TRANSCODE_CALLBACK_SECRET }}" \
+            -H "content-type: application/json" \
+            --data "{\"job_id\":\"$JOB_ID\",\"ok\":false,\"error\":\"transcode worker failed — the video may be private or password-protected\",\"github_run_id\":\"${{ github.run_id }}\"}" || true
