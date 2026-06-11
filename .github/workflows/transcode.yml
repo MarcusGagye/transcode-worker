@@ -59,10 +59,13 @@ jobs:
         run: |
           set -euo pipefail
           # --quiet: yt-dlp would otherwise echo URLs/titles into the public log.
+          # stderr is captured, NOT printed: on failure yt-dlp can echo URL variants
+          # (e.g. player.vimeo.com/…) that don't exactly match the masked string.
           yt-dlp --quiet --no-warnings --no-progress --referer "https://vimeo.com/" \
             -f "ba" -x --audio-format mp3 --audio-quality 5 \
             --postprocessor-args "-ac 1" \
-            -o "audio.%(ext)s" "$VIDEO_URL"
+            -o "audio.%(ext)s" "$VIDEO_URL" 2>/tmp/ytdlp.err \
+            || { echo "yt-dlp failed (exit $?) — error detail suppressed from public logs"; exit 1; }
           ls -lh audio.mp3
 
       - name: Upload audio via pre-signed URL
