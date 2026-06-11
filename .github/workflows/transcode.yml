@@ -6,9 +6,8 @@ name: Transcode
 # orchestrator at runtime (bearer-authed) and masks both, so nothing sensitive appears in
 # the publicly visible run logs.
 #
-# Required repo secrets:
-#   SUPABASE_URL                - https://<project>.supabase.co
-#   SUPABASE_SERVICE_ROLE_KEY   - service role key (Storage write)
+# Required repo secrets (deliberately minimal — no storage credentials live here; the
+# orchestrator hands out a pre-signed, single-purpose upload URL per job):
 #   TRANSCODE_CALLBACK_SECRET   - bearer for the job-detail fetch + result callback
 #   ONBRIO_URL                  - optional; defaults to https://onbriohq.com
 
@@ -38,12 +37,12 @@ jobs:
           resp=$(curl -sSf "$ONBRIO_URL/api/transcription/transcode-job?job_id=$JOB_ID" \
             -H "Authorization: Bearer ${{ secrets.TRANSCODE_CALLBACK_SECRET }}")
           video_url=$(jq -er .video_url <<<"$resp")
-          storage_path=$(jq -er .storage_path <<<"$resp")
+          upload_url=$(jq -er .upload_url <<<"$resp")
           # Mask BEFORE writing to outputs so neither value can ever print in public logs.
           echo "::add-mask::$video_url"
-          echo "::add-mask::$storage_path"
+          echo "::add-mask::$upload_url"
           echo "video_url=$video_url" >> "$GITHUB_OUTPUT"
-          echo "storage_path=$storage_path" >> "$GITHUB_OUTPUT"
+          echo "upload_url=$upload_url" >> "$GITHUB_OUTPUT"
 
       - name: Install yt-dlp + ffmpeg
         run: |
@@ -66,15 +65,12 @@ jobs:
             -o "audio.%(ext)s" "$VIDEO_URL"
           ls -lh audio.mp3
 
-      - name: Upload audio to Supabase Storage
+      - name: Upload audio via pre-signed URL
         env:
-          STORAGE_PATH: ${{ steps.job.outputs.storage_path }}
+          UPLOAD_URL: ${{ steps.job.outputs.upload_url }}
         run: |
           set -euo pipefail
-          curl -sSf -o /dev/null -X POST \
-            "${{ secrets.SUPABASE_URL }}/storage/v1/object/client-assets/$STORAGE_PATH" \
-            -H "Authorization: Bearer ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}" \
-            -H "apikey: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}" \
+          curl -sSf -o /dev/null -X PUT "$UPLOAD_URL" \
             -H "Content-Type: audio/mpeg" \
             -H "x-upsert: true" \
             --data-binary @audio.mp3
