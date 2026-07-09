@@ -1,8 +1,8 @@
 name: Transcode
 
-# Free transcode worker for HLS-only videos (e.g. Vimeo) that the transcriber can't ingest
-# directly. This repo is PUBLIC so Actions minutes are free — therefore the dispatch carries
-# ONLY an opaque job id. The worker fetches the actual video URL + storage path from the
+# Free transcode worker for HLS-only videos (e.g. Vimeo, Fathom) that the transcriber can't
+# ingest directly. This repo is PUBLIC so Actions minutes are free — therefore the dispatch
+# carries ONLY an opaque job id. The worker fetches the actual video URL + storage path from the
 # orchestrator at runtime (bearer-authed) and masks both, so nothing sensitive appears in
 # the publicly visible run logs.
 #
@@ -58,11 +58,17 @@ jobs:
           VIDEO_URL: ${{ steps.job.outputs.video_url }}
         run: |
           set -euo pipefail
+          # Referer must match the SOURCE origin (vimeo.com, fathom.video, …). A wrong/static
+          # referer makes some CDNs 403, so derive it from the video URL's own origin rather
+          # than hardcoding one provider. Not echoed — VIDEO_URL is masked.
+          REFERER="$(printf '%s' "$VIDEO_URL" | sed -E 's#^(https?://[^/]+).*#\1/#')"
           # --quiet: yt-dlp would otherwise echo URLs/titles into the public log.
           # stderr is captured, NOT printed: on failure yt-dlp can echo URL variants
           # (e.g. player.vimeo.com/…) that don't exactly match the masked string.
-          yt-dlp --quiet --no-warnings --no-progress --referer "https://vimeo.com/" \
-            -f "ba" -x --audio-format mp3 --audio-quality 5 \
+          # -f "ba/b": prefer an audio-only stream, else fall back to best combined A/V
+          # (Fathom HLS often has no standalone audio track) — then -x extracts the audio.
+          yt-dlp --quiet --no-warnings --no-progress --referer "$REFERER" \
+            -f "ba/b" -x --audio-format mp3 --audio-quality 5 \
             --postprocessor-args "-ac 1" \
             -o "audio.%(ext)s" "$VIDEO_URL" 2>/tmp/ytdlp.err \
             || { echo "yt-dlp failed (exit $?) — error detail suppressed from public logs"; exit 1; }
